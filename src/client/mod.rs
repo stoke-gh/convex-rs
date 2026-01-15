@@ -45,7 +45,11 @@ use crate::{
         },
     },
     sync::{
-        web_socket_manager::WebSocketManager,
+        web_socket_manager::{
+            BoxedStreamFactory,
+            StreamFactory,
+            WebSocketManager,
+        },
         SyncProtocol,
         WebSocketState,
     },
@@ -149,13 +153,25 @@ impl ConvexClient {
 
         let base_client = BaseConvexClient::new();
 
-        let protocol = WebSocketManager::open(
-            ws_url,
-            response_sender,
-            builder.on_state_change,
-            client_id.as_str(),
-        )
-        .await?;
+        // Choose connection method based on builder config
+        let protocol = if let Some(factory) = builder.stream_factory {
+            WebSocketManager::open_with_factory(
+                ws_url,
+                factory,
+                response_sender,
+                builder.on_state_change,
+                client_id.as_str(),
+            )
+            .await?
+        } else {
+            WebSocketManager::open(
+                ws_url,
+                response_sender,
+                builder.on_state_change,
+                client_id.as_str(),
+            )
+            .await?
+        };
 
         let listen_handle = tokio::spawn(worker(
             response_receiver,
@@ -400,6 +416,7 @@ pub struct ConvexClientBuilder {
     deployment_url: String,
     client_id: Option<String>,
     on_state_change: Option<mpsc::Sender<WebSocketState>>,
+    stream_factory: Option<BoxedStreamFactory>,
 }
 
 impl ConvexClientBuilder {
@@ -409,6 +426,7 @@ impl ConvexClientBuilder {
             deployment_url: deployment_url.to_string(),
             client_id: None,
             on_state_change: None,
+            stream_factory: None,
         }
     }
 
@@ -422,6 +440,39 @@ impl ConvexClientBuilder {
     /// state.
     pub fn with_on_state_change(mut self, on_state_change: mpsc::Sender<WebSocketState>) -> Self {
         self.on_state_change = Some(on_state_change);
+        self
+    }
+
+    /// Use a stream factory for WebSocket connections.
+    ///
+    /// This enables connections through HTTP proxies. The factory will be
+    /// called on initial connect and each reconnection attempt. The factory
+    /// must return streams that:
+    /// - Have the HTTP CONNECT tunnel established (if using proxy)
+    /// - Have TLS applied (if connecting to wss://)
+    ///
+    /// # Example
+    /// ```ignore
+    /// use convex::{ConvexClientBuilder, StreamFactory, BoxedStream};
+    /// use async_trait::async_trait;
+    ///
+    /// struct ProxyFactory { /* ... */ }
+    ///
+    /// #[async_trait]
+    /// impl StreamFactory for ProxyFactory {
+    ///     async fn connect(&self) -> anyhow::Result<BoxedStream> {
+    ///         // Connect to proxy, establish tunnel, apply TLS...
+    ///         todo!()
+    ///     }
+    /// }
+    ///
+    /// let client = ConvexClientBuilder::new("https://myapp.convex.cloud")
+    ///     .with_stream_factory(ProxyFactory { /* ... */ })
+    ///     .build()
+    ///     .await?;
+    /// ```
+    pub fn with_stream_factory(mut self, factory: impl StreamFactory) -> Self {
+        self.stream_factory = Some(Box::new(factory));
         self
     }
 
