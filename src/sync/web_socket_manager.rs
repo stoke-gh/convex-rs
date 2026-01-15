@@ -1,5 +1,6 @@
 use std::{
     convert::Infallible,
+    pin::Pin,
     time::Duration,
 };
 
@@ -23,6 +24,10 @@ use futures::{
     StreamExt,
 };
 use tokio::{
+    io::{
+        AsyncRead,
+        AsyncWrite,
+    },
     net::TcpStream,
     sync::{
         mpsc,
@@ -36,6 +41,7 @@ use tokio::{
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_tungstenite::{
+    client_async,
     connect_async,
     tungstenite::{
         self,
@@ -61,6 +67,97 @@ const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(15);
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// A trait combining AsyncRead and AsyncWrite for use in trait objects.
+pub trait AsyncReadWrite: AsyncRead + AsyncWrite {}
+impl<T: AsyncRead + AsyncWrite> AsyncReadWrite for T {}
+
+/// A boxed stream type that can be used with custom connections (e.g., through proxies).
+/// The stream must have TLS already applied if connecting to a wss:// URL.
+pub type BoxedStream = Pin<Box<dyn AsyncReadWrite + Unpin + Send + 'static>>;
+type CustomWsStream = WebSocketStream<BoxedStream>;
+
+/// A factory for creating streams for WebSocket connections.
+///
+/// Implement this trait to provide custom connection logic, such as
+/// connecting through HTTP proxies.
+///
+/// # Example
+/// ```ignore
+/// use convex::{StreamFactory, BoxedStream};
+/// use async_trait::async_trait;
+///
+/// struct ProxyStreamFactory {
+///     proxy_addr: String,
+///     target_host: String,
+/// }
+///
+/// #[async_trait]
+/// impl StreamFactory for ProxyStreamFactory {
+///     async fn connect(&self) -> anyhow::Result<BoxedStream> {
+///         // Connect to proxy, establish tunnel, apply TLS...
+///         todo!()
+///     }
+/// }
+/// ```
+#[async_trait]
+pub trait StreamFactory: Send + Sync + 'static {
+    /// Create a new stream for WebSocket connection.
+    ///
+    /// This method is called on initial connect and each reconnection attempt.
+    /// The returned stream must have TLS already applied if connecting to a wss:// URL.
+    async fn connect(&self) -> anyhow::Result<BoxedStream>;
+}
+
+/// A boxed stream factory.
+pub type BoxedStreamFactory = Box<dyn StreamFactory>;
+
+enum StreamVariant {
+    Standard(WsStream),
+    Custom(CustomWsStream),
+}
+
+enum ConnectionMode {
+    /// Standard mode: connect via URL using tokio-tungstenite
+    Standard { ws_url: Url },
+    /// Factory mode: use provided factory to create streams
+    Factory {
+        ws_url: Url,
+        factory: BoxedStreamFactory,
+    },
+}
+
+impl futures::Stream for StreamVariant {
+    type Item = Result<Message, tungstenite::Error>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        match self.get_mut() {
+            StreamVariant::Standard(s) => Pin::new(s).poll_next(cx),
+            StreamVariant::Custom(s) => Pin::new(s).poll_next(cx),
+        }
+    }
+}
+
+impl futures::stream::FusedStream for StreamVariant {
+    fn is_terminated(&self) -> bool {
+        match self {
+            StreamVariant::Standard(s) => s.is_terminated(),
+            StreamVariant::Custom(s) => s.is_terminated(),
+        }
+    }
+}
+
+impl StreamVariant {
+    async fn send(&mut self, msg: Message) -> Result<(), tungstenite::Error> {
+        match self {
+            StreamVariant::Standard(s) => s.send(msg).await,
+            StreamVariant::Custom(s) => s.send(msg).await,
+        }
+    }
+}
+
 #[derive(Debug)]
 enum WebSocketRequest {
     SendMessage(ClientMessage, oneshot::Sender<()>),
@@ -68,11 +165,11 @@ enum WebSocketRequest {
 }
 
 struct WebSocketInternal {
-    ws_stream: WsStream,
+    ws_stream: StreamVariant,
     last_server_response: Instant,
 }
 struct WebSocketWorker {
-    ws_url: Url,
+    connection_mode: ConnectionMode,
     on_response: mpsc::Sender<ProtocolResponse>,
     on_state_change: Option<mpsc::Sender<WebSocketState>>,
     internal_receiver: Fuse<UnboundedReceiverStream<WebSocketRequest>>,
@@ -101,7 +198,7 @@ impl SyncProtocol for WebSocketManager {
     ) -> anyhow::Result<Self> {
         let (internal_sender, internal_receiver) = mpsc::unbounded_channel();
         let worker_handle = tokio::spawn(WebSocketWorker::run(
-            ws_url,
+            ConnectionMode::Standard { ws_url },
             on_response,
             on_state_change,
             internal_receiver,
@@ -129,6 +226,42 @@ impl SyncProtocol for WebSocketManager {
     }
 }
 
+impl WebSocketManager {
+    /// Open a WebSocket connection using a stream factory.
+    ///
+    /// This is useful for connecting through HTTP proxies where you need to
+    /// establish the tunnel connection first. The factory will be called
+    /// on initial connect and each reconnection attempt.
+    ///
+    /// **Important**:
+    /// - The factory must return streams with TLS already applied for wss:// URLs
+    /// - The ws_url is still needed for the WebSocket handshake Host header
+    ///
+    /// For usage, see the [`ConvexClientBuilder::with_stream_factory`](crate::ConvexClientBuilder::with_stream_factory)
+    /// method which is the recommended way to use this functionality.
+    pub async fn open_with_factory(
+        ws_url: Url,
+        factory: BoxedStreamFactory,
+        on_response: mpsc::Sender<ProtocolResponse>,
+        on_state_change: Option<mpsc::Sender<WebSocketState>>,
+        client_id: &str,
+    ) -> anyhow::Result<Self> {
+        let (internal_sender, internal_receiver) = mpsc::unbounded_channel();
+        let worker_handle = tokio::spawn(WebSocketWorker::run(
+            ConnectionMode::Factory { ws_url, factory },
+            on_response,
+            on_state_change,
+            internal_receiver,
+            client_id.to_string(),
+        ));
+
+        Ok(WebSocketManager {
+            internal_sender,
+            worker_handle,
+        })
+    }
+}
+
 impl WebSocketWorker {
     /// How often heartbeat pings are sent.
     const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -136,7 +269,7 @@ impl WebSocketWorker {
     const SERVER_INACTIVITY_THRESHOLD: Duration = Duration::from_secs(30);
 
     async fn run(
-        ws_url: Url,
+        connection_mode: ConnectionMode,
         on_response: mpsc::Sender<ProtocolResponse>,
         on_state_change: Option<mpsc::Sender<WebSocketState>>,
         internal_receiver: mpsc::UnboundedReceiver<WebSocketRequest>,
@@ -146,7 +279,7 @@ impl WebSocketWorker {
         let backoff = Backoff::new(INITIAL_BACKOFF, MAX_BACKOFF);
 
         let mut worker = Self {
-            ws_url,
+            connection_mode,
             on_response,
             on_state_change,
             internal_receiver: UnboundedReceiverStream::new(internal_receiver).fuse(),
@@ -179,6 +312,7 @@ impl WebSocketWorker {
                 },
                 Err(e) => e,
             };
+            // Reconnect with backoff (same for both Standard and Factory modes)
             worker.connection_count += 1;
             last_close_reason = e.to_string();
             let delay = worker.backoff.fail(&mut rand::rng());
@@ -222,16 +356,40 @@ impl WebSocketWorker {
         } else {
             "reconnect"
         };
-        tracing::debug!("trying to {verb} to {}", self.ws_url);
-        let mut internal = WebSocketInternal::new(
-            self.ws_url.clone(),
-            self.connection_count,
-            last_close_reason,
-            max_seen_transition,
-            client_id,
-        )
-        .await?;
-        tracing::debug!("completed websocket {verb} to {}", self.ws_url);
+
+        let ws_url = match &self.connection_mode {
+            ConnectionMode::Standard { ws_url } => ws_url.clone(),
+            ConnectionMode::Factory { ws_url, .. } => ws_url.clone(),
+        };
+
+        tracing::debug!("trying to {verb} to {}", ws_url);
+
+        let mut internal = match &self.connection_mode {
+            ConnectionMode::Standard { ws_url } => {
+                WebSocketInternal::new(
+                    ws_url.clone(),
+                    self.connection_count,
+                    last_close_reason,
+                    max_seen_transition,
+                    client_id,
+                )
+                .await?
+            }
+            ConnectionMode::Factory { ws_url, factory } => {
+                let stream = factory.connect().await?;
+                WebSocketInternal::new_with_stream(
+                    ws_url.clone(),
+                    stream,
+                    self.connection_count,
+                    last_close_reason,
+                    max_seen_transition,
+                    client_id,
+                )
+                .await?
+            }
+        };
+
+        tracing::debug!("completed websocket {verb} to {}", ws_url);
         if let Some(state_change_sender) = &self.on_state_change {
             let _ = state_change_sender.try_send(WebSocketState::Connected);
         }
@@ -330,7 +488,59 @@ impl WebSocketInternal {
 
         let last_server_response = Instant::now();
         let mut internal = WebSocketInternal {
-            ws_stream,
+            ws_stream: StreamVariant::Standard(ws_stream),
+            last_server_response,
+        };
+
+        // Send an initial connect message on the new websocket
+        let session_id = Uuid::new_v4();
+        let message = ClientMessage::Connect {
+            session_id: SessionId::new(session_id),
+            connection_count,
+            last_close_reason,
+            max_observed_timestamp,
+            client_ts: Some(0),
+        };
+        let msg = Message::Text(
+            serde_json::Value::try_from(message)
+                .context("JSONSerializationErrorOnConnect")?
+                .to_string()
+                .into(),
+        );
+        internal.send_worker(msg).await?;
+
+        Ok(internal)
+    }
+
+    /// Create a new WebSocketInternal using a pre-connected stream.
+    ///
+    /// This is useful for connecting through HTTP proxies where the stream
+    /// has already been established and TLS applied.
+    async fn new_with_stream(
+        ws_url: Url,
+        stream: BoxedStream,
+        connection_count: u32,
+        last_close_reason: String,
+        max_observed_timestamp: Option<Timestamp>,
+        client_id: &str,
+    ) -> anyhow::Result<WebSocketInternal> {
+        let mut request = (&ws_url).into_client_request().context("Bad WS Url")?;
+        request.headers_mut().insert(
+            "Convex-Client",
+            client_id.try_into().context("Bad client id")?,
+        );
+
+        let (ws_stream, response) = client_async(request, stream)
+            .await
+            .map_err(|e| anyhow::anyhow!("WebSocket handshake failed: {e}"))?;
+
+        if let Some(msg) = deprecation_message(response.headers()) {
+            tracing::warn!("{msg}");
+        }
+
+        let last_server_response = Instant::now();
+        let mut internal = WebSocketInternal {
+            ws_stream: StreamVariant::Custom(ws_stream),
             last_server_response,
         };
 

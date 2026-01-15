@@ -58,7 +58,14 @@ pub use client::{
     ConvexClient,
     ConvexClientBuilder,
 };
-pub use sync::WebSocketState;
+pub use sync::{
+    web_socket_manager::{
+        BoxedStream,
+        BoxedStreamFactory,
+        StreamFactory,
+    },
+    WebSocketState,
+};
 
 pub mod base_client;
 #[doc(inline)]
